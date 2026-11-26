@@ -1,0 +1,25 @@
+{
+  "name": "wa-commerce-ads",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/main.ts",
+    "mcp": "node --env-file-if-exists=.env mcp/index.ts",
+    "demo": "node --env-file-if-exists=.env scripts/demo.ts",
+    "test": "node --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@hono/node-server": "1.19.9",
+    "@mikusnuz/meta-ads-mcp": "1.6.1",
+    "@modelcontextprotocol/sdk": "1.29.0",
+    "hono": "4.12.8",
+    "zod": "4.3.6"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "typescript": "5.9.3"
+  }
+}

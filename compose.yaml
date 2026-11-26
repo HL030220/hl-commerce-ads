@@ -1,0 +1,32 @@
+services:
+  ads:
+    build: .
+    env_file: .env
+    environment:
+      PORT: "8787"
+      ADS_BIND_HOST: 0.0.0.0
+      ADS_DB_PATH: /app/data/ads.sqlite
+    ports:
+      - "127.0.0.1:${ADS_HOST_PORT:-8787}:8787"
+    volumes:
+      - ads_data:/app/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/health').then(r=>{if(!r.ok)process.exitCode=1}).catch(()=>process.exitCode=1)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.11.2
+    profiles: [tunnel]
+    command: [tunnel, --no-autoupdate, run]
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    depends_on:
+      ads:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  ads_data:

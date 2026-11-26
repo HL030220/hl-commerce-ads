@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "wa-commerce-ads": {
+      "command": "node",
+      "args": ["/absolute/path/to/wa-commerce-ads/mcp/index.ts"],
+      "env": {
+        "ADS_SERVICE_URL": "http://localhost:8787",
+        "ADS_MCP_TOKEN": "replace-with-the-service-mcp-token",
+        "ADS_DATA_SOURCE": "mock"
+      }
+    }
+  }
+}
