@@ -8,6 +8,7 @@ export type OutboxJob = { event_id: string; payload: string; attempts: number };
 export type AttemptResult = { state: string; payload?: unknown; httpCode?: number; response?: unknown; nextAt?: number };
 export type ProposalStatus = "pending" | "approved" | "rejected" | "executing" | "executed" | "failed";
 export type Proposal = { id: string; input: string; status: ProposalStatus; created_at: number; updated_at: number };
+const ctwaWaitMs = 86_400_000;
 
 export class Store {
   readonly db: DatabaseSync;
@@ -25,7 +26,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS orders_date ON orders (ordered_at);
       CREATE TABLE IF NOT EXISTS outbox (
         event_id TEXT PRIMARY KEY REFERENCES orders(event_id), status TEXT NOT NULL,
-        attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL
+        attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, dispatch_payload TEXT
       );
       CREATE INDEX IF NOT EXISTS outbox_due ON outbox(status, next_at);
       CREATE TABLE IF NOT EXISTS deliveries (
@@ -49,6 +50,12 @@ export class Store {
         id TEXT PRIMARY KEY, status TEXT, daily_budget_minor INTEGER
       );
     `);
+    const columns = this.db.prepare("PRAGMA table_info(outbox)").all();
+    if (!columns.some(({ name }) => name === "dispatch_payload")) this.transaction(() => {
+      this.db.exec(`ALTER TABLE outbox ADD COLUMN dispatch_payload TEXT;
+        UPDATE outbox SET dispatch_payload = (SELECT payload FROM orders WHERE orders.event_id = outbox.event_id)
+        WHERE status = 'retry_wait'`);
+    });
   }
 
   transaction<T>(operation: () => T): T {
@@ -63,19 +70,47 @@ export class Store {
     }
   }
 
-  accept(event: OrderEvent, now: number): boolean {
+  accept(event: OrderEvent, now: number): "accepted" | "updated" | "duplicate" {
     return this.transaction(() => {
       const inserted = this.db.prepare("INSERT INTO orders VALUES (?, ?, ?) ON CONFLICT(event_id) DO NOTHING")
         .run(event.event_id, JSON.stringify(event), Date.parse(event.timestamp));
-      if (!inserted.changes) return false;
-      this.db.prepare("INSERT INTO outbox (event_id, status, next_at) VALUES (?, 'pending', ?)").run(event.event_id, now);
-      return true;
+      if (inserted.changes) {
+        const waitsForCtwa = event.order.ctwa_status === "pending" && (event.order.attribution.fbclid || event.customer?.phone_sha256);
+        const nextAt = waitsForCtwa ? Math.max(now, Date.parse(event.timestamp) + ctwaWaitMs) : now;
+        this.db.prepare("INSERT INTO outbox (event_id, status, next_at) VALUES (?, 'pending', ?)").run(event.event_id, nextAt);
+        return "accepted";
+      }
+
+      if (event.order.ctwa_status !== "resolved") return "duplicate";
+      const previous: OrderEvent = JSON.parse(String(this.db.prepare("SELECT payload FROM orders WHERE event_id = ?").get(event.event_id)?.payload));
+      const { ctwa_clid, source_id } = event.order.attribution;
+      const attributed = Boolean(ctwa_clid && source_id);
+      if (previous.order.ctwa_status === "resolved" || (previous.order.ctwa_status !== "pending" && !attributed)) return "duplicate";
+      previous.order.ctwa_status = "resolved";
+      if (attributed) {
+        Object.assign(previous.order.attribution, { ctwa_clid, source_id });
+        delete previous.order.client_user_agent;
+        if (event.customer) previous.customer = event.customer;
+        else delete previous.customer;
+      }
+      this.db.prepare("UPDATE orders SET payload = ? WHERE event_id = ?").run(JSON.stringify(previous), event.event_id);
+      this.db.prepare(`UPDATE outbox SET status = 'pending', next_at = ?, dispatch_payload = NULL WHERE event_id = ?
+        AND ((status = 'pending' AND dispatch_payload IS NULL) OR (status = 'local_only' AND ?))`)
+        .run(now, event.event_id, Number(attributed));
+      return "updated";
     });
   }
 
   due(now: number): OutboxJob | undefined {
-    return this.db.prepare(`SELECT o.event_id, o.payload, q.attempts FROM outbox q JOIN orders o USING(event_id)
-      WHERE q.status IN ('pending', 'retry_wait') AND q.next_at <= ? ORDER BY q.next_at, o.event_id LIMIT 1`).get(now) as OutboxJob | undefined;
+    return this.transaction(() => {
+      const job = this.db.prepare(`SELECT o.event_id, COALESCE(q.dispatch_payload, o.payload) AS payload, q.attempts
+        FROM outbox q JOIN orders o USING(event_id) WHERE q.status IN ('pending', 'retry_wait') AND q.next_at <= ?
+        ORDER BY q.next_at, o.event_id LIMIT 1`).get(now) as OutboxJob | undefined;
+      // Freeze the route before the first attempt so a late referral cannot cause a second Meta conversion.
+      if (job) this.db.prepare("UPDATE outbox SET dispatch_payload = ? WHERE event_id = ? AND dispatch_payload IS NULL")
+        .run(job.payload, job.event_id);
+      return job;
+    });
   }
 
   finish(job: OutboxJob, result: AttemptResult, now: number) {

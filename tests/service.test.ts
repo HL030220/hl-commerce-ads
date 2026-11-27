@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { once } from "node:events";
+import { mkdtempSync, rmdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { serve } from "@hono/node-server";
@@ -20,12 +24,13 @@ const config = readConfig({ ADS_WEBHOOK_SECRET: "test-only-webhook-secret", ADS_
 const auth = `Basic ${Buffer.from(`${config.ADS_ADMIN_USER}:${config.ADS_ADMIN_PASSWORD}`).toString("base64")}`;
 const bearer = `Bearer ${config.ADS_MCP_TOKEN}`;
 const phone = "a".repeat(64);
+const browserAgent = "Browser fixture/1.0";
 const banner = { slug: "catalog-retargeting", placement: "home_top", image_url: "https://shop.example.test/coffee.jpg",
   alt: "Coffee offer", enabled: true, link_url: "https://shop.example.test/?utm_content=main&utm_medium=promotion" };
 
 function order(id = "order_1", attribution: OrderEvent["order"]["attribution"] = {}, withPhone = false): OrderEvent {
   return { schema_version: 1, event: "order.placed", event_id: `order.placed:${id}`, timestamp: new Date(now).toISOString(),
-    order: { id, display_id: 1024, currency_code: "myr", total: 33, items_count: 2, attribution },
+    order: { id, display_id: 1024, currency_code: "myr", total: 33, items_count: 2, attribution, client_user_agent: browserAgent },
     ...(withPhone ? { customer: { phone_sha256: phone } } : {}) };
 }
 
@@ -54,6 +59,12 @@ test("Webhook authenticates the exact raw body and rejects invalid secrets, sign
   assert.equal((await send(badVersion, { "X-Ads-Signature": signed(badVersion) })).status, 400);
   const withPii = JSON.stringify({ ...order(), customer: { phone: "+60123456789" } });
   assert.equal((await send(withPii, { "X-Ads-Signature": signed(withPii) })).status, 400);
+  for (const change of [{ client_user_agent: "x".repeat(513) }, { client_user_agent: "bad\ragent" },
+    { attribution: { ctwa_clid: "fixture", source_id: "invalid" } }]) {
+    const input = order();
+    const badContext = JSON.stringify({ ...input, order: { ...input.order, ...change } });
+    assert.equal((await send(badContext, { "X-Ads-Signature": signed(badContext) })).status, 400);
+  }
   assert.equal(store.db.prepare("SELECT count(*) AS n FROM orders").get()?.n, 0);
   assert.equal((await send()).status, 202);
 });
@@ -73,13 +84,107 @@ test("CAPI payload snapshots cover CTWA precedence, web click, phone match and l
   const v = { ...config, META_PAGE_ID: "1234" };
   const common = { event_name: "Purchase", event_id: "order.placed:order_1", event_time: now / 1000, custom_data: { value: 33, currency: "MYR" } };
   const web = { ...common, action_source: "website", event_source_url: "https://shop.example.test/checkout" };
-  assert.deepEqual(purchase(order("order_1", { ctwa_clid: "wa123", fbclid: "fb123" }, true), v), { ...common,
+  assert.deepEqual(purchase(order("order_1", { ctwa_clid: "wa123", source_id: "12345", fbclid: "fb123" }, true), v), { ...common,
     action_source: "business_messaging", messaging_channel: "whatsapp", user_data: { ctwa_clid: "wa123", page_id: "1234", ph: [phone] } });
   assert.deepEqual(purchase(order("order_1", { fbclid: "fb123", fbclid_ts: "1764172800000" }), v), { ...web,
-    user_data: { fbc: "fb.1.1764172800000.fb123" } });
-  assert.deepEqual(purchase(order("order_1", { fbclid: "fb123" }), v)?.user_data, { fbc: `fb.1.${now}.fb123` });
-  assert.deepEqual(purchase(order("order_1", {}, true), v), { ...web, user_data: { ph: [phone] } });
+    user_data: { fbc: "fb.1.1764172800000.fb123", client_user_agent: browserAgent } });
+  assert.deepEqual(purchase(order("order_1", { fbclid: "fb123" }), v)?.user_data, { fbc: `fb.1.${now}.fb123`, client_user_agent: browserAgent });
+  assert.deepEqual(purchase(order("order_1", {}, true), v), { ...web, user_data: { ph: [phone], client_user_agent: browserAgent } });
   assert.equal(purchase(order("order_1", { utm_source: "storefront_banner" }), v), undefined);
+});
+
+test("Signed CTWA resolution releases the held order and sends one business Purchase for the same event", async (t) => {
+  const { app, store } = fixture(t);
+  const initial = order("ctwa-order", { fbclid: "fixture-web-click" }, true);
+  initial.order.ctwa_status = "pending";
+  const resolution = structuredClone(initial);
+  resolution.order.ctwa_status = "resolved";
+  Object.assign(resolution.order.attribution, { ctwa_clid: "fixture-wa-click", source_id: "12345" });
+  const send = (event: OrderEvent) => {
+    const body = JSON.stringify(event);
+    return app.request("/webhooks/orders", { method: "POST", body, headers: {
+      "X-Ads-Webhook-Secret": config.ADS_WEBHOOK_SECRET, "X-Ads-Signature": signed(body),
+    } });
+  };
+  const calls: unknown[] = [];
+  const tick = createWorker(store, { ...config, CAPI_MODE: "test", META_PAGE_ID: "1234" }, async (_url, init) => {
+    calls.push(JSON.parse(String(init?.body)).data[0]);
+    return Response.json({ events_received: 1 });
+  }, () => now);
+  assert.equal((await send(initial)).status, 202);
+  assert.equal(await tick(), false);
+  const updated = await send(resolution);
+  assert.equal(updated.status, 202);
+  assert.deepEqual(await updated.json(), { status: "updated" });
+  assert.equal((await send(resolution)).status, 200);
+  assert.equal((await send(initial)).status, 200);
+  assert.equal(await tick(), true);
+  assert.equal(await tick(), false);
+  assert.deepEqual(calls, [purchase(resolution, { ...config, META_PAGE_ID: "1234" })]);
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM orders").get()?.n, 1);
+});
+
+test("A late CTWA resolution updates attribution without changing an active website attempt or retry", async (t) => {
+  const { store } = fixture(t);
+  const initial = order("late-ctwa-order", {}, true);
+  initial.order.ctwa_status = "pending";
+  const resolution = structuredClone(initial);
+  resolution.order.ctwa_status = "resolved";
+  resolution.order.attribution = { ctwa_clid: "fixture-wa-click", source_id: "12345" };
+  let time = now;
+  store.accept(initial, time);
+  const routes: string[] = [];
+  const tick = createWorker(store, { ...config, CAPI_MODE: "live", META_PAGE_ID: "1234" }, async (_url, init) => {
+    routes.push(JSON.parse(String(init?.body)).data[0].action_source);
+    if (routes.length === 1) {
+      assert.equal(store.accept(resolution, time), "updated");
+      return Response.json({}, { status: 500 });
+    }
+    return Response.json({ events_received: 1 });
+  }, () => time);
+  time += 86_400_000 - 1;
+  assert.equal(await tick(), false);
+  time += 1;
+  assert.equal(await tick(), true);
+  time += 5000;
+  assert.equal(await tick(), true);
+  assert.equal(await tick(), false);
+  assert.deepEqual(routes, ["website", "website"]);
+  assert.equal(store.db.prepare("SELECT json_extract(payload, '$.order.attribution.source_id') AS ad FROM orders").get()?.ad, "12345");
+});
+
+test("Legacy website events without a browser agent are recorded without attempting a Meta request", async (t) => {
+  const { store } = fixture(t);
+  const legacy = order("legacy", {}, true);
+  delete legacy.order.client_user_agent;
+  store.accept(legacy, now);
+  const tick = createWorker(store, { ...config, CAPI_MODE: "test" }, async () => assert.fail("Missing website context must not call Meta"), () => now);
+  assert.equal(await tick(), true);
+  assert.deepEqual(JSON.parse(String(store.db.prepare("SELECT response FROM deliveries").get()?.response)), { error: "missing_client_user_agent" });
+});
+
+test("Existing SQLite volumes preserve the original route of a scheduled retry during the upgrade", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wa-ads-upgrade-"));
+  const file = join(root, "ads.sqlite");
+  const old = new DatabaseSync(file);
+  old.exec(`CREATE TABLE orders (event_id TEXT PRIMARY KEY, payload TEXT NOT NULL, ordered_at INTEGER NOT NULL);
+    CREATE TABLE outbox (event_id TEXT PRIMARY KEY, status TEXT NOT NULL, attempts INTEGER NOT NULL, next_at INTEGER NOT NULL)`);
+  const initial = order("upgrade", {}, true);
+  old.prepare("INSERT INTO orders VALUES (?, ?, ?)").run(initial.event_id, JSON.stringify(initial), now);
+  old.prepare("INSERT INTO outbox VALUES (?, 'retry_wait', 1, ?)").run(initial.event_id, now);
+  old.close();
+  const upgraded = new Store(file);
+  t.after(() => {
+    upgraded.db.close();
+    for (const path of [file, `${file}-wal`, `${file}-shm`]) rmSync(path, { force: true });
+    rmdirSync(root);
+  });
+  const resolved = structuredClone(initial);
+  resolved.order.ctwa_status = "resolved";
+  resolved.order.attribution = { ctwa_clid: "fixture-wa-click", source_id: "12345" };
+  assert.equal(upgraded.accept(resolved, now), "updated");
+  assert.equal(upgraded.due(now)?.attempts, 1);
+  assert.equal(upgraded.due(now)?.payload, JSON.stringify(initial));
 });
 
 test("Outbox records redacted attempts, doubles the retry delay and stops after six total attempts", async (t) => {

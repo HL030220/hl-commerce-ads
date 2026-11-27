@@ -10,8 +10,9 @@ const httpUrl = z.url({ protocol: /^https?$/ }).max(2048).refine((value) => {
 
 export const attributionSchema = z.object({
   utm_source: text, utm_medium: text, utm_campaign: text, utm_content: text,
-  fbclid: text, gclid: text, ctwa_clid: text, fbclid_ts: z.string().regex(/^\d{13}$/),
-}).partial().strict();
+  fbclid: text, gclid: text, ctwa_clid: z.string().regex(/^[A-Za-z0-9_./+=-]{1,512}$/),
+  source_id: z.string().regex(/^\d{1,32}$/), fbclid_ts: z.string().regex(/^\d{13}$/),
+}).partial().strict().refine((value) => !value.source_id || Boolean(value.ctwa_clid));
 
 export const orderEventSchema = z.strictObject({
   schema_version: z.literal(1),
@@ -25,9 +26,12 @@ export const orderEventSchema = z.strictObject({
     total: z.number().nonnegative().max(Number.MAX_SAFE_INTEGER / 100),
     items_count: z.number().int().nonnegative(),
     attribution: attributionSchema,
+    client_user_agent: z.string().regex(/^[\x20-\x7e]{1,512}$/).refine((value) => value.trim() === value).optional(),
+    ctwa_status: z.enum(["pending", "resolved"]).optional(),
   }),
   customer: z.strictObject({ phone_sha256: z.string().regex(/^[\da-f]{64}$/) }).optional(),
-}).refine((data) => data.event_id === `order.placed:${data.order.id}`);
+}).refine((data) => data.event_id === `order.placed:${data.order.id}`)
+  .refine(({ order }) => order.ctwa_status !== "pending" || !order.attribution.ctwa_clid);
 export type OrderEvent = z.infer<typeof orderEventSchema>;
 
 export const bannerSchema = z.strictObject({

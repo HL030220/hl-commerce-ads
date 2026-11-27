@@ -50,8 +50,8 @@ export function createApp(store: Store, config: Config, provider: AdsDataProvide
     }
     const event = orderEventSchema.safeParse(value);
     if (!event.success) return c.text("Invalid order event or schema version", 400);
-    const inserted = store.accept(event.data, clock());
-    return c.json({ status: inserted ? "accepted" : "duplicate" }, inserted ? 202 : 200);
+    const status = store.accept(event.data, clock());
+    return c.json({ status }, status === "duplicate" ? 200 : 202);
   });
 
   app.use("/api/banners", async (c, next) => {

@@ -18,6 +18,7 @@ const admin = `Basic ${Buffer.from(`${config.ADS_ADMIN_USER}:${config.ADS_ADMIN_
 const bannerApi = `${ads}/api/banners?placement=home_top`;
 const campaign = "catalog-retargeting";
 const alt = "Malaysian coffee offer";
+const browserAgent = "Commerce Ads demonstration browser/1.0";
 const client = new Client({ name: "commerce-ads-demo", version: "1.0.0" });
 
 async function tool(name: string, args: Record<string, unknown> = {}) {
@@ -47,7 +48,7 @@ class Session {
   async request(url: string, body?: unknown) {
     const cookie = [...this.cookies.entries()].map(([key, value]) => `${key}=${value}`).join("; ");
     const response = await fetch(url, {
-      headers: { cookie, ...(body === undefined ? {} : { Origin: shop, "Content-Type": "application/json" }) },
+      headers: { cookie, "User-Agent": browserAgent, ...(body === undefined ? {} : { Origin: shop, "Content-Type": "application/json" }) },
       ...(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }),
       redirect: "error",
     });
@@ -130,6 +131,7 @@ try {
       const dashboard = await page();
       assert.ok(dashboard.includes("&quot;event_name&quot;: &quot;Purchase&quot;"));
       assert.ok(dashboard.includes("&quot;ph&quot;"));
+      assert.ok(dashboard.includes(`&quot;client_user_agent&quot;: &quot;${browserAgent}&quot;`));
       console.log(JSON.stringify({ demo_order_number: order.display_id, attribution: current.source,
         increase_rm: order.total, capi: "dry_run", evidence: "Purchase and hashed phone visible to the operator" }));
       break;

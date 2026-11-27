@@ -21,6 +21,7 @@ export function purchase(event: OrderEvent, config: Config) {
     user_data: {
       ...(ctwa_clid ? { ctwa_clid, ...(config.META_PAGE_ID ? { page_id: config.META_PAGE_ID } : {}) }
         : fbclid ? { fbc: `fb.1.${clickTime}.${fbclid}` } : {}),
+      ...(!ctwa_clid && event.order.client_user_agent ? { client_user_agent: event.order.client_user_agent } : {}),
       ...(phone ? { ph: [phone] } : {}),
     },
     custom_data: { value: event.order.total, currency: event.order.currency_code.toUpperCase() },
@@ -69,6 +70,8 @@ export function createWorker(store: Store, config: Config, request: typeof fetch
         result = { ...record, state: "failed" };
         if (mapped.action_source === "business_messaging" && !config.META_PAGE_ID) {
           result.response = { error: "missing_page_id" };
+        } else if (mapped.action_source === "website" && !event.order.client_user_agent) {
+          result.response = { error: "missing_client_user_agent" };
         } else {
           try {
             const response = await request(`https://graph.facebook.com/${config.META_GRAPH_VERSION}/${config.META_CAPI_DATASET_ID}/events`, {
